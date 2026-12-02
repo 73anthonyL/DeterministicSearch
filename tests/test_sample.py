@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +15,16 @@ from dsearch.extract import extract
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "make_sample.py"
+
+# MuPDF writes its own version into every file it saves, in a header comment and
+# in the trailer. Those bytes change with each MuPDF release and say nothing
+# about whether the script and the committed file still agree.
+MUPDF_STAMP = re.compile(rb"MuPDF \d+(?:\.\d+)*")
+
+
+def digest(path: Path) -> str:
+    """Hash a PDF's bytes with MuPDF's version stamp blanked out."""
+    return hashlib.sha256(MUPDF_STAMP.sub(b"MuPDF", path.read_bytes())).hexdigest()
 
 
 class TestPackagedSample:
@@ -52,7 +63,11 @@ class TestPackagedSample:
 @pytest.mark.skipif(not SCRIPT.is_file(), reason="scripts/ is not in the installed package")
 class TestGenerator:
     def test_committed_pdf_matches_the_script(self, tmp_path: Path):
-        """Regenerating the sample must give the committed bytes, or the two have drifted."""
+        """Regenerating the sample must give the committed bytes, or the two have drifted.
+
+        The comparison leaves out MuPDF's version stamp, so a PyMuPDF upgrade
+        that changes nothing else does not ask for the file to be regenerated.
+        """
         spec = importlib.util.spec_from_file_location("make_sample", SCRIPT)
         assert spec is not None
         assert spec.loader is not None
@@ -62,6 +77,16 @@ class TestGenerator:
         out = tmp_path / "sample.pdf"
         pages = module.build(module.DEFAULT_TEXT, out)
         assert pages == len(extract(out))
-        committed = hashlib.sha256(sample.sample_path().read_bytes()).hexdigest()
-        regenerated = hashlib.sha256(out.read_bytes()).hexdigest()
-        assert regenerated == committed, "run `uv run python scripts/make_sample.py` and commit"
+        assert digest(out) == digest(sample.sample_path()), (
+            "run `uv run python scripts/make_sample.py` and commit"
+        )
+
+    def test_digest_ignores_only_the_mupdf_version(self, tmp_path: Path):
+        old = tmp_path / "old.pdf"
+        new = tmp_path / "new.pdf"
+        changed = tmp_path / "changed.pdf"
+        old.write_bytes(b"% Written by MuPDF 1.28.2\n<</Producer(MuPDF 1.28.2)>>\nbody")
+        new.write_bytes(b"% Written by MuPDF 1.28.6\n<</Producer(MuPDF 1.28.6)>>\nbody")
+        changed.write_bytes(b"% Written by MuPDF 1.28.2\n<</Producer(MuPDF 1.28.2)>>\nBody")
+        assert digest(old) == digest(new)
+        assert digest(old) != digest(changed)
